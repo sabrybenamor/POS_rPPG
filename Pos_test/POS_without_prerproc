@@ -1,0 +1,322 @@
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+
+# ============================================================
+# POS core algorithm adapted to match the paper more closely
+# - no signal preprocessing
+# - no skin mask
+# - no saturation rejection
+# - no G-channel normalization
+# - no detrending
+# - no whitening
+# - no bandpass
+# - no Welch HR estimation
+#
+# Output saved:
+#   1) raw RGB traces
+#   2) raw POS BVP
+# ============================================================
+
+VIDEO_PATH = r"E:\pos_test\test_videos\subject42_ubfc2.avi"
+FPS = 30.0
+
+# Paper-style POS window:
+# In the paper the window is defined as 1.6 s.
+WIN_SEC = 1.6
+WINDOW_LEN = int(round(FPS * WIN_SEC))
+
+SHOW_FACE_BOX = False
+DEBUG_WINDOW_NAME = "POS Core Tracking"
+
+SAVE_RGB_PATH = r"E:\pos_test\rgb_subject42_pos_core.npy"
+SAVE_BVP_PATH = r"E:\pos_test\bvp_subject42_pos_core.npy"
+
+
+# ---------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------
+
+def clamp(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+def clamp_box(x, y, w, h, W, H):
+    x = int(clamp(x, 0, W - 2))
+    y = int(clamp(y, 0, H - 2))
+    w = int(clamp(w, 2, W - x))
+    h = int(clamp(h, 2, H - y))
+    return x, y, w, h
+
+
+def roi_mean_rgb(frame_bgr, x, y, w, h):
+    """
+    Raw spatial RGB average over ROI.
+    This matches the paper much better than the current version
+    because it avoids extra preprocessing.
+    """
+    Hf, Wf = frame_bgr.shape[:2]
+    x, y, w, h = clamp_box(x, y, w, h, Wf, Hf)
+    roi = frame_bgr[y:y+h, x:x+w]
+
+    if roi.size == 0:
+        return None
+
+    # OpenCV is BGR -> convert mean to RGB
+    mean_bgr = np.mean(roi.reshape(-1, 3), axis=0)
+    mean_rgb = mean_bgr[::-1].astype(np.float64)
+    return mean_rgb
+
+
+def make_subrois(face_xywh):
+    """
+    Same anatomical ROIs as your file.
+    This is not signal preprocessing; it is ROI selection.
+    """
+    x, y, w, h = face_xywh
+    return [
+        (x + int(0.25*w), y + int(0.10*h), int(0.50*w), int(0.18*h)),   # forehead
+        (x + int(0.05*w), y + int(0.45*h), int(0.25*w), int(0.20*h)),   # left cheek
+        (x + int(0.70*w), y + int(0.45*h), int(0.25*w), int(0.20*h)),   # right cheek
+    ]
+
+
+def pos_core(rgb_traces, window_len, eps=1e-8):
+    """
+    Core POS algorithm from the paper:
+      1) temporal normalization in each window
+      2) projection with POS matrix
+      3) alpha tuning: h = S1 + alpha*S2
+      4) overlap-add
+
+    rgb_traces shape: [N, 3]
+    returns:
+      bvp_raw: [N]
+    """
+    RGB = np.asarray(rgb_traces, dtype=np.float64)
+    N = RGB.shape[0]
+
+    H = np.zeros(N, dtype=np.float64)
+
+    # POS projection matrix from the paper
+    P = np.array([
+        [0.0,  1.0, -1.0],
+        [-2.0, 1.0,  1.0]
+    ], dtype=np.float64)
+
+    for n in range(window_len, N + 1):
+        m = n - window_len
+
+        # window: L x 3
+        C = RGB[m:n, :]
+
+        # temporal normalization
+        mean_color = np.mean(C, axis=0, keepdims=True)   # 1 x 3
+        Cn = C / (mean_color + eps)                      # L x 3
+
+        # make it 3 x L for matrix form
+        CnT = Cn.T
+
+        S = P @ CnT
+        S1 = S[0, :]
+        S2 = S[1, :]
+
+        alpha = np.std(S1) / (np.std(S2) + eps)
+
+        # POS paper uses plus sign
+        h = S1 + alpha * S2
+
+        # remove local mean before overlap-add
+        h = h - np.mean(h)
+
+        H[m:n] += h
+
+    return H
+
+
+# ---------------------------------------------------------------
+# Face detection / tracking
+# ---------------------------------------------------------------
+
+face_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+
+cap = cv2.VideoCapture(VIDEO_PATH)
+if not cap.isOpened():
+    raise RuntimeError("Could not open video.")
+
+rgb_tracks = []
+
+face_box = None
+prev_gray = None
+track_pts = None
+
+USE_TRACKING = True
+REDETECT_EVERY = int(round(FPS * 2.0))
+MIN_TRACK_PTS = 10
+MAX_TRACK_LOSS = int(round(FPS * 0.5))
+track_loss = 0
+frame_idx = 0
+last_rgb = None
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    Hf, Wf = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    need_detect = (
+        face_box is None
+        or (frame_idx % REDETECT_EVERY == 0)
+        or (track_loss > MAX_TRACK_LOSS)
+    )
+
+    if need_detect:
+        faces = face_cascade.detectMultiScale(gray, 1.2, 5)
+        if len(faces) > 0:
+            faces = sorted(faces, key=lambda b: b[2] * b[3], reverse=True)
+            face_box = tuple(map(int, faces[0]))
+            track_loss = 0
+
+            if USE_TRACKING:
+                x, y, w, h = face_box
+                x, y, w, h = clamp_box(x, y, w, h, Wf, Hf)
+                face_roi_gray = gray[y:y+h, x:x+w]
+                pts = cv2.goodFeaturesToTrack(
+                    face_roi_gray,
+                    maxCorners=80,
+                    qualityLevel=0.01,
+                    minDistance=5
+                )
+                if pts is not None and len(pts) >= MIN_TRACK_PTS:
+                    pts[:, 0, 0] += x
+                    pts[:, 0, 1] += y
+                    track_pts = pts.astype(np.float32)
+                else:
+                    track_pts = None
+        else:
+            face_box = None
+            track_pts = None
+            track_loss += 1
+    else:
+        if (
+            USE_TRACKING
+            and prev_gray is not None
+            and track_pts is not None
+            and len(track_pts) >= MIN_TRACK_PTS
+        ):
+            next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+                prev_gray, gray, track_pts, None
+            )
+            st = status.reshape(-1).astype(bool)
+            good_new = next_pts[st]
+            good_old = track_pts[st]
+
+            if good_new is not None and len(good_new) >= MIN_TRACK_PTS:
+                flow = (good_new - good_old).reshape(-1, 2)
+                dx = float(np.median(flow[:, 0]))
+                dy = float(np.median(flow[:, 1]))
+                x, y, w, h = face_box
+                x, y = x + dx, y + dy
+                x, y, w, h = clamp_box(
+                    int(round(x)), int(round(y)), int(w), int(h), Wf, Hf
+                )
+                face_box = (x, y, w, h)
+                track_pts = good_new.reshape(-1, 1, 2).astype(np.float32)
+                track_loss = 0
+            else:
+                track_loss += 1
+        else:
+            track_loss += 1
+
+    prev_gray = gray.copy()
+
+    if face_box is None:
+        if last_rgb is not None:
+            rgb_tracks.append(last_rgb)
+        frame_idx += 1
+        continue
+
+    subrois = make_subrois(face_box)
+    rgb_list = []
+
+    for (sx, sy, sw, sh) in subrois:
+        mean_rgb = roi_mean_rgb(frame, sx, sy, sw, sh)
+        if mean_rgb is not None:
+            rgb_list.append(mean_rgb)
+
+    if len(rgb_list) == 0:
+        if last_rgb is not None:
+            rgb_tracks.append(last_rgb)
+        frame_idx += 1
+        continue
+
+    # Simple average across sub-ROIs
+    fused_rgb = np.mean(np.vstack(rgb_list), axis=0)
+
+    last_rgb = fused_rgb
+    rgb_tracks.append(fused_rgb)
+
+    if SHOW_FACE_BOX:
+        disp = frame.copy()
+        x, y, w, h = face_box
+        cv2.rectangle(disp, (x, y), (x+w, y+h), (0, 255, 0), 2)
+        for (sx, sy, sw, sh) in subrois:
+            cv2.rectangle(disp, (sx, sy), (sx+sw, sy+sh), (255, 0, 0), 1)
+        cv2.imshow(DEBUG_WINDOW_NAME, disp)
+        if cv2.waitKey(1) & 0xFF == 27:
+            break
+
+    frame_idx += 1
+
+cap.release()
+if SHOW_FACE_BOX:
+    cv2.destroyAllWindows()
+
+
+# ---------------------------------------------------------------
+# POS core extraction
+# ---------------------------------------------------------------
+
+RGB = np.array(rgb_tracks, dtype=np.float64)
+N = RGB.shape[0]
+
+if N < WINDOW_LEN + 5:
+    raise RuntimeError(f"Not enough frames: N={N}, need > {WINDOW_LEN+5}")
+
+bvp_raw = pos_core(RGB, WINDOW_LEN)
+
+# Save both so you can compare later
+np.save(SAVE_RGB_PATH, RGB)
+np.save(SAVE_BVP_PATH, bvp_raw)
+
+print("Saved raw RGB traces to:", SAVE_RGB_PATH)
+print("Saved POS-core BVP to  :", SAVE_BVP_PATH)
+
+
+# ---------------------------------------------------------------
+# Display
+# ---------------------------------------------------------------
+
+t = np.arange(N) / FPS
+
+fig, axes = plt.subplots(2, 1, figsize=(13, 7))
+
+axes[0].plot(t, RGB[:, 0], label="R")
+axes[0].plot(t, RGB[:, 1], label="G")
+axes[0].plot(t, RGB[:, 2], label="B")
+axes[0].set_title("Raw spatial RGB traces")
+axes[0].set_xlabel("Time (s)")
+axes[0].legend()
+axes[0].grid(True)
+
+axes[1].plot(t, bvp_raw)
+axes[1].set_title("POS core BVP (raw, no preprocessing)")
+axes[1].set_xlabel("Time (s)")
+axes[1].grid(True)
+
+plt.tight_layout()
+plt.show()
